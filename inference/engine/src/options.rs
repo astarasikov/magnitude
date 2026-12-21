@@ -1098,7 +1098,7 @@ impl ExecutionManifest {
             kernel_cache,
             model_store,
             release,
-            tuning: TuningSettings::STANDARD,
+            tuning: TuningSettings::standard(),
             tuning_trace: None,
             plan_form: None,
             memory_limits: seismic::MemoryLimits::default(),

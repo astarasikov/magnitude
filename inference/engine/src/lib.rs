@@ -30,4 +30,6 @@ pub mod options;
 pub mod planning;
 pub mod preview;
 pub mod telemetry;
+#[cfg(test)]
+mod tuning_budget_tests;
 pub mod worker;

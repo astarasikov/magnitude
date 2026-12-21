@@ -419,6 +419,26 @@ impl TuningSettings {
         budget: STANDARD_TUNING_BUDGET,
         fresh: false,
     };
+
+    /// [`Self::STANDARD`], with the budget overridable by `MAGNITUDE_TUNING_BUDGET_S` (whole seconds; unset or
+    /// empty = the standard 60 s). The budget is part of every stored result's key, so a load under another budget
+    /// searches afresh once and later loads under it reuse those results. On an RTX 5080 with Muse Glimmer 1.5 30B
+    /// the standard budget expires before the K8V4 attention units are searched (their canonical defaults are ~37%
+    /// slower per launch than the searched choices); 606 s searches them.
+    ///
+    /// # Panics
+    /// For a value that is not a whole number of seconds.
+    pub fn standard() -> Self {
+        match std::env::var("MAGNITUDE_TUNING_BUDGET_S").ok().filter(|seconds| !seconds.trim().is_empty()) {
+            Some(seconds) => Self {
+                budget: Duration::from_secs(
+                    seconds.trim().parse().unwrap_or_else(|error| panic!("MAGNITUDE_TUNING_BUDGET_S={seconds}: {error}")),
+                ),
+                fresh: false,
+            },
+            None => Self::STANDARD,
+        }
+    }
 }
 /// The search's constants (§D2), the same for every unit on every device.
 ///
