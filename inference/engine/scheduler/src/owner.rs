@@ -3474,6 +3474,32 @@ impl<F: ProgramFamily> Service<F> {
                 selectable.insert(id);
             }
         }
+        // Tuning experiment (perf-tune-5080): MAGNITUDE_MAX_ACTIVE=N admits at most N requests at once; later ones
+        // wait here, FIFO by admission, and never reach make_resident (so no memory-wait timeout). A request counts
+        // as started once it is resident, has been served, or was preempted: its continuations are never held back.
+        // Motivation: on one 16 GB card, 4 concurrent agent sessions gained only 4-9% over serial while evicting
+        // each other's cached prefixes.
+        if let Some(cap) = max_active() {
+            let started = |request: &Request| {
+                request.state.generation().is_resident()
+                    || request.record.service_ns > 0
+                    || request.record.preemption_debt > 0
+            };
+            let active = self
+                .requests
+                .values()
+                .filter(|request| started(request) && request.state.generation().finish_reason().is_none())
+                .count();
+            let mut fresh: Vec<(u64, RequestId)> = selectable
+                .iter()
+                .filter(|id| !started(&self.requests[*id]))
+                .map(|id| (self.requests[id].record.waiting_since, *id))
+                .collect();
+            fresh.sort_unstable();
+            for (_, id) in fresh.into_iter().skip(cap.saturating_sub(active)) {
+                selectable.remove(&id);
+            }
+        }
         selectable
     }
 
@@ -12561,4 +12587,14 @@ mod front_rows_tests {
             &[CacheKind::Drafter, CacheKind::Vision]
         );
     }
+}
+
+/// `MAGNITUDE_MAX_ACTIVE` (tuning experiment): the most requests started at once; unset = no cap.
+fn max_active() -> Option<usize> {
+    static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("MAGNITUDE_MAX_ACTIVE")
+            .ok()
+            .map(|v| v.parse().unwrap_or_else(|error| panic!("MAGNITUDE_MAX_ACTIVE={v}: {error}")))
+    })
 }
