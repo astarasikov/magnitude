@@ -398,9 +398,12 @@ impl ChatInput {
                                 ToolResultPart::Image(image) => media(image),
                             })
                             .collect::<Result<Vec<_>, _>>()?;
+                        // The call's name too: templates that lack it look it up by scanning every
+                        // message's calls (Muse Glimmer), quadratic in a long agent session.
                         messages.push(json!({
                             "role": "tool",
                             "tool_call_id": exchange.call.id,
+                            "name": exchange.call.name,
                             "content": content(parts),
                         }));
                     }
