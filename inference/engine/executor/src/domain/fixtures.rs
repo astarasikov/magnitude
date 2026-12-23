@@ -3071,3 +3071,8 @@ impl ProgramFamily for TestFamily {
         Ok(ReadySubmission::new(core, workspace, ()))
     }
 }
+
+/// The resource plan `domain` was planned with (what a prefix cache's capacity derives from).
+pub fn resource_plan<F: ProgramFamily>(domain: &ExecutorDomain<F>) -> &crate::ResourcePlan {
+    domain.execution.resources()
+}

@@ -268,11 +268,32 @@ impl PrefixCacheCapacity {
 
     pub fn from_resource_plan(plan: &ResourcePlan) -> Self {
         let capacity = plan.capacity();
+        // Tuning experiment (perf-tune-5080): MAGNITUDE_PREFIX_SCALE=N lets retained prefixes hold N planned
+        // workloads (entries and bytes) at runtime, without changing the plan. The plan sizes both for one
+        // conversation at the full context, which under 3-5 concurrent agent sessions released every other
+        // session's prefix after each turn (90-257 s re-prefills); the device ledger and capacity relief still
+        // evict by value when physical room runs out.
+        Self::scaled(
+            Self { max_entries: capacity.retention_entries, workload_state_bytes: capacity.workload_state_bytes },
+            prefix_scale(std::env::var("MAGNITUDE_PREFIX_SCALE").ok().as_deref()),
+        )
+    }
+
+    /// `planned` (one conversation) held `scale` times over, entries and bytes.
+    pub fn scaled(planned: Self, scale: u64) -> Self {
         Self {
-            max_entries: capacity.retention_entries,
-            workload_state_bytes: capacity.workload_state_bytes,
+            max_entries: planned.max_entries.saturating_mul(scale as usize),
+            workload_state_bytes: planned.workload_state_bytes.saturating_mul(scale),
         }
     }
+}
+
+/// The `MAGNITUDE_PREFIX_SCALE` multiple: 1 (upstream: one conversation) when unset; at least 1.
+pub fn prefix_scale(value: Option<&str>) -> u64 {
+    value
+        .map(|v| v.parse().unwrap_or_else(|error| panic!("MAGNITUDE_PREFIX_SCALE={v}: {error}")))
+        .unwrap_or(1)
+        .max(1)
 }
 
 /// The exact numerical prefix identity of a retained state: its tokens,
@@ -2879,6 +2900,20 @@ mod tests {
         plan_periodic_checkpoints(&mut branches, with_media.path(), 0, 2048, |_| false);
         assert_eq!(branches, BTreeSet::from([4096]));
     }
+
+    #[test]
+    fn prefix_scale_is_one_unless_named() {
+        assert_eq!(prefix_scale(None), 1);
+        assert_eq!(prefix_scale(Some("4")), 4);
+        assert_eq!(prefix_scale(Some("0")), 1);
+        let planned = PrefixCacheCapacity { max_entries: 24, workload_state_bytes: 1000 };
+        assert_eq!(PrefixCacheCapacity::scaled(planned, 1), planned);
+        assert_eq!(
+            PrefixCacheCapacity::scaled(planned, 4),
+            PrefixCacheCapacity { max_entries: 96, workload_state_bytes: 4000 }
+        );
+    }
+
 }
 
 #[cfg(test)]

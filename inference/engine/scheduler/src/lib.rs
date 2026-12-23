@@ -8,6 +8,8 @@ pub mod domain;
 pub mod owner;
 pub mod policy;
 pub mod prefix_cache;
+#[cfg(test)]
+mod prefix_scale_tests;
 pub mod protocol;
 pub mod publication;
 pub mod round_driver;
