@@ -8,6 +8,8 @@ mod command;
 mod compile;
 pub mod direct;
 mod driver;
+#[cfg(test)]
+mod event_poll_tests;
 mod enqueue;
 mod executor;
 mod graph_cost;

@@ -693,7 +693,7 @@ impl Context {
         let waited = self
             .driver
             .check(unsafe { self.enqueue().event_record(event, stream) }, what)
-            .and_then(|()| self.driver.check(unsafe { (self.driver.event_synchronize)(event) }, what));
+            .and_then(|()| wait_event(&self.driver, event, what));
         self.release_blocking_event(event);
         waited
     }
@@ -1403,6 +1403,39 @@ impl Stream {
 /// Classify a `cuStreamQuery` / `cuEventQuery` status code: `Ok(true)` on
 /// `CUDA_SUCCESS` (0), `Ok(false)` on `CUDA_ERROR_NOT_READY`, and `Err(code)`
 /// on any real driver or device error.
+/// `MAGNITUDE_EVENT_POLL_US` (tuning experiment, branch perf-tune-5080): when set, a host wait on an event polls
+/// `cuEventQuery` with this many microseconds of sleep between polls (0 = spin) instead of sleeping in
+/// `cuEventSynchronize`, so a completion is noticed within about that time rather than after a blocking wake-up.
+fn event_poll_interval() -> Option<Duration> {
+    static POLL: OnceLock<Option<Duration>> = OnceLock::new();
+    *POLL.get_or_init(|| event_poll_setting(std::env::var("MAGNITUDE_EVENT_POLL_US").ok().as_deref()))
+}
+
+/// The polling interval a `MAGNITUDE_EVENT_POLL_US` value names: none when unset (block in `cuEventSynchronize`).
+fn event_poll_setting(value: Option<&str>) -> Option<Duration> {
+    value.map(|us| Duration::from_micros(us.parse().unwrap_or_else(|error| panic!("MAGNITUDE_EVENT_POLL_US={us}: {error}"))))
+}
+
+/// Wait for `event` (its context current): `cuEventSynchronize`, or the polling wait of [`event_poll_interval`].
+fn wait_event(driver: &Driver, event: Handle, what: &'static str) -> Result<(), DriverError> {
+    wait_event_with(driver, event, what, event_poll_interval())
+}
+
+/// [`wait_event`] with an explicit polling interval (`None`: `cuEventSynchronize`).
+fn wait_event_with(driver: &Driver, event: Handle, what: &'static str, poll: Option<Duration>) -> Result<(), DriverError> {
+    let Some(interval) = poll else {
+        return driver.check(unsafe { (driver.event_synchronize)(event) }, what);
+    };
+    loop {
+        match classify_query_status(unsafe { (driver.event_query)(event) }) {
+            Ok(true) => return Ok(()),
+            Ok(false) if interval.is_zero() => std::hint::spin_loop(),
+            Ok(false) => std::thread::sleep(interval),
+            Err(code) => return driver.check(code, what),
+        }
+    }
+}
+
 fn classify_query_status(status: ResultCode) -> Result<bool, ResultCode> {
     if status == 0 {
         Ok(true)
@@ -1506,12 +1539,7 @@ impl Event {
 
     pub fn synchronize(&self) -> Result<(), DriverError> {
         let _current = self.context.enter()?;
-        unsafe {
-            self.context.driver.check(
-                (self.context.driver.event_synchronize)(self.raw),
-                "event synchronization",
-            )
-        }
+        wait_event(&self.context.driver, self.raw, "event synchronization")
     }
 
     /// `true` once every command recorded before the event has completed.
@@ -3884,6 +3912,21 @@ pub(crate) fn occupancy_max_active_blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `MAGNITUDE_EVENT_POLL_US`: unset keeps upstream's blocking `cuEventSynchronize`; 0 spins on `cuEventQuery`;
+    /// N polls every N microseconds.
+    #[test]
+    fn event_poll_setting_is_off_unless_named() {
+        assert_eq!(event_poll_setting(None), None);
+        assert_eq!(event_poll_setting(Some("0")), Some(Duration::ZERO));
+        assert_eq!(event_poll_setting(Some("50")), Some(Duration::from_micros(50)));
+    }
+
+    #[test]
+    #[should_panic(expected = "MAGNITUDE_EVENT_POLL_US=fast")]
+    fn event_poll_setting_refuses_a_non_number() {
+        event_poll_setting(Some("fast"));
+    }
 
     /// A device without virtual memory management (the A10-8Q vGPU slice)
     /// has `cuMemAlloc`'s page as its granularity, and nothing asks it the
