@@ -70,6 +70,18 @@ pub struct Instance {
 
 static CURRENT: Mutex<Weak<Instance>> = Mutex::new(Weak::new());
 
+/// The process's instance, held until the process exits (or a device-lost invalidation replaces it): destroying the
+/// last instance makes the Vulkan loader unload every ICD (NVIDIA's `libnvidia-glcore` / `libnvidia-tls`, Mesa's
+/// drivers) and dropping the `ash::Entry` unloads `libvulkan` itself, while threads that touched Vulkan still hold
+/// thread-specific data whose destructors point into those libraries: such a thread exiting afterwards jumps into
+/// unmapped code (SIGSEGV in `__nptl_deallocate_tsd`). Seen whenever discoveries overlap, e.g. the executor's drafted
+/// fixtures run three at a time.
+static HELD: Mutex<Option<Arc<Instance>>> = Mutex::new(None);
+
+fn hold(instance: &Arc<Instance>) {
+    *HELD.lock().expect("the held-instance lock is never poisoned") = Some(Arc::clone(instance));
+}
+
 /// The process's instance, created when none is held, or why the loader is
 /// unusable.
 pub(crate) fn instance() -> Result<Arc<Instance>, LoaderError> {
@@ -79,6 +91,7 @@ pub(crate) fn instance() -> Result<Arc<Instance>, LoaderError> {
     }
     let instance = Arc::new(Instance::create()?);
     *current = Arc::downgrade(&instance);
+    hold(&instance);
     Ok(instance)
 }
 
@@ -93,6 +106,10 @@ pub(crate) fn invalidate(stale: &Arc<Instance>) {
         .is_some_and(|held| Arc::ptr_eq(&held, stale))
     {
         *current = Weak::new();
+        let mut held = HELD.lock().expect("the held-instance lock is never poisoned");
+        if held.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, stale)) {
+            *held = None;
+        }
     }
 }
 
@@ -103,6 +120,7 @@ pub(crate) fn fresh() -> Result<Arc<Instance>, LoaderError> {
     let instance = Arc::new(Instance::create()?);
     let mut current = CURRENT.lock().expect("the instance lock is never poisoned");
     *current = Arc::downgrade(&instance);
+    hold(&instance);
     Ok(instance)
 }
 

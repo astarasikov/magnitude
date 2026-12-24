@@ -19,6 +19,8 @@ pub mod direct;
 pub mod formation;
 mod graph_cost;
 mod instance;
+#[cfg(test)]
+mod instance_tests;
 mod memory;
 mod numbering;
 pub mod probe;
