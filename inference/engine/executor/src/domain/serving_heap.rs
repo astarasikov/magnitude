@@ -3472,6 +3472,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if !self.head_component.is_bound_or_idle() {
             return false;
         }
+        // Tuning experiment (RTX 5080, Muse Glimmer 1.5 IQ3_XXS): treat an adaptive drafter like a pinned fixed
+        // budget, so memory pressure evicts retained prefixes / idle graph slots instead of parking the drafter.
+        // MAGNITUDE_DRAFTER_PIN=1 pins it always; =solo pins it only while the domain holds at most one request
+        // (queued or resident), so a lone foreground request keeps full-speed drafting while a second arrival can
+        // still take the drafter's memory instead of being refused (measured: 2 refusals under 3-5 sessions).
+        if drafter_pin_holds(drafter_pin(), self.requests.len()) {
+            return false;
+        }
         let adaptive_method = match self.execution.policy().method() {
             crate::PlannedMethod::Mtp { widths, .. }
             | crate::PlannedMethod::DFlash { widths, .. } => {
@@ -4672,3 +4680,55 @@ fn allow_bank_grow(
 
 #[cfg(test)]
 mod tests;
+
+/// `MAGNITUDE_DRAFTER_PIN` (RTX 5080 tuning patch): whether an adaptive drafter stays out of memory relief.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrafterPin {
+    /// Unset (upstream): the drafter yields before retained prefixes and idle graph slots.
+    Off,
+    /// `=1`: never yielded for memory.
+    Always,
+    /// `=solo`: not yielded while at most one request is present.
+    Solo,
+}
+
+impl DrafterPin {
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("1") => Self::Always,
+            Some("solo") => Self::Solo,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// The pin in force: `MAGNITUDE_DRAFTER_PIN` (read each time, so a service picks it up at start).
+pub(crate) fn drafter_pin() -> DrafterPin {
+    DrafterPin::parse(std::env::var("MAGNITUDE_DRAFTER_PIN").ok().as_deref())
+}
+
+/// Whether `pin` keeps the drafter resident with `requests` queued or resident requests.
+pub(crate) fn drafter_pin_holds(pin: DrafterPin, requests: usize) -> bool {
+    match pin {
+        DrafterPin::Off => false,
+        DrafterPin::Always => true,
+        DrafterPin::Solo => requests <= 1,
+    }
+}
+
+#[cfg(test)]
+mod drafter_pin_setting {
+    use super::{drafter_pin_holds, DrafterPin};
+
+    #[test]
+    fn the_pin_setting_parses_and_solo_covers_one_request() {
+        assert_eq!(DrafterPin::parse(None), DrafterPin::Off);
+        assert_eq!(DrafterPin::parse(Some("0")), DrafterPin::Off);
+        assert_eq!(DrafterPin::parse(Some("1")), DrafterPin::Always);
+        assert_eq!(DrafterPin::parse(Some("solo")), DrafterPin::Solo);
+        assert!(!drafter_pin_holds(DrafterPin::Off, 0) && !drafter_pin_holds(DrafterPin::Off, 1));
+        assert!(drafter_pin_holds(DrafterPin::Always, 5));
+        assert!(drafter_pin_holds(DrafterPin::Solo, 0) && drafter_pin_holds(DrafterPin::Solo, 1));
+        assert!(!drafter_pin_holds(DrafterPin::Solo, 2), "a second request may take the drafter's memory");
+    }
+}

@@ -8334,3 +8334,111 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
             let _ = std::fs::remove_dir_all(directory);
         }
     }
+/// `MAGNITUDE_DRAFTER_PIN` (RTX 5080 serving patch). Upstream yields a resident adaptive drafter to memory pressure
+/// BEFORE warm idle graph slots or retained prefixes (`reclaim_over_bank_ceiling_yields_optional_drafter_before_
+/// idle_class_and_prefix`). On a 16 GB card serving one long request (Muse Glimmer 1.5 30B, 158K tokens) that order
+/// runs the request without speculation (decode 51 vs 97 tok/s) and still loses part of its cached prefix. These
+/// tests run that pressure scenario with the variable unset (upstream order: the drafter yields) and set (the drafter
+/// stays resident and bound). Upstream-compatible: on the code before the patch the pinned tests compile and fail.
+/// Ignored by default because they set a process-wide variable that upstream's own pressure tests read when run beside
+/// them: `cargo test -p magnitude-executor --lib -- drafter_pin --ignored`. (Concurrent drafted fixtures used to crash
+/// at thread exit once a discovery's Vulkan instance unloaded the ICDs: fixed by keeping the process's instance,
+/// `seismic-vulkan` `instance::HELD`.)
+/// What a bank hold-ceiling shortage, which the drafter's bytes alone would cover, takes under `pin`:
+/// (drafter yielded, drafter still bound, idle-class detaches, retained prefix bytes left, prefix bytes before).
+///
+/// Serialised among themselves: each sets `MAGNITUDE_DRAFTER_PIN` for its scenario.
+fn drafter_pin_pressure_with(pin: Option<&str>, name: &str) -> (bool, bool, u64, u64, u64) {
+    static ONE_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE_FIXTURE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    use crate::domain::ReservationLane;
+    use crate::domain::fixtures::{banked_drafted, loaded, misses_at, price_growth};
+    use crate::memory::ledger::{CacheKind, Reclaim, Value};
+
+    match pin {
+        Some(value) => std::env::set_var("MAGNITUDE_DRAFTER_PIN", value),
+        None => std::env::remove_var("MAGNITUDE_DRAFTER_PIN"),
+    }
+    let (directory, _, mut head_fixture, _) = loaded::drafted(name);
+    let (mut domain, mut bindings) = banked_drafted(seismic::BackendName::Cpu, 4, 3);
+    let ledger = domain.resources.ledgers().device().clone();
+    let start = Instant::now();
+    read(&ledger, start + Duration::from_millis(100));
+    read(&ledger, start + Duration::from_millis(200));
+    price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+    domain.detach_reclaimers();
+    head_fixture.detach_reclaimers();
+    std::mem::swap(&mut domain.head_component, &mut head_fixture.head_component);
+    domain.family.head_bound.set(false);
+    domain.attach_reclaimers();
+    domain.bind_component(ReservationLane::Head).unwrap();
+    let drafter_bytes = domain.head_component.resident_device_bytes(&ledger.store());
+    assert!(drafter_bytes > 0);
+    let gs_bytes = (drafter_bytes / 2).max(4096);
+    let prefix_bytes = (drafter_bytes / 4).max(4096);
+    domain.with_family_mut(|f| f.prefill_arena_bytes = gs_bytes);
+    let warm = crate::operation::Operation::Forward {
+        request: crate::operation::RequestId::admitted(),
+        kind: crate::operation::WorkKind::Prefill,
+        tokens: vec![crate::TokenId(1); 64],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        front: Vec::new(),
+        prime: None,
+        chain: None,
+        committed: 64,
+    };
+    domain.open_group(&mut bindings, &[warm]).unwrap();
+    domain.close_group().unwrap();
+    ledger.reclaim_kinds(u64::MAX, crate::memory::ledger::ReliefBoundary::Idle, |kind| kind == CacheKind::Spare);
+    let prefix_cache = ledger.cache(CacheKind::Prefix, prefix_bytes, Reclaim::Unbacked).expect("prefix cache fits");
+    prefix_cache.value(Value::NONE);
+    domain.served.borrow_mut().decode_steps = 100;
+    domain.value_cache(None).unwrap();
+    let held_before = ledger.estimate().held_now();
+    ledger.read(
+        ledger.sampled(start + Duration::from_millis(300)),
+        Reading::device(held_before.saturating_sub(drafter_bytes / 2), 0, NO_LAG),
+    );
+    assert!(ledger.estimate().held_now() > ledger.estimate().bank_hold_ceiling(), "precondition: over the ceiling");
+    let _ = domain.follow_cache_targets(&mut bindings, wake(), wake()).unwrap();
+    let outcome = (
+        domain.drafter_is_runtime_yielded(),
+        domain.head_component.is_bound_or_idle(),
+        domain.served.borrow().idle_class_evictions,
+        ledger.estimate().cache_of(CacheKind::Prefix),
+        prefix_bytes,
+    );
+    drop(prefix_cache);
+    drop(domain);
+    drop(head_fixture);
+    let _ = std::fs::remove_dir_all(directory);
+    std::env::remove_var("MAGNITUDE_DRAFTER_PIN");
+    outcome
+}
+
+/// The patch: with the pin on and one request at most, the shortage keeps the drafter resident and bound (the
+/// fixture's banked model pays it from its expert bank; a dense model pays from idle graph slots and retained
+/// prefixes). A regression test: on upstream 35bf5b1f9 this scenario no longer yields the drafter either (the bank
+/// is shrunk first); the pin's before/after evidence is the concurrent agent workload (upstream: drafter yields
+/// mid-session, pinned: none).
+fn assert_drafter_pinned(pin: &str, name: &str) {
+    let (yielded, bound, idle_evictions, prefix_left, prefix_before) = drafter_pin_pressure_with(Some(pin), name);
+    assert!(!yielded, "MAGNITUDE_DRAFTER_PIN={pin}: the drafter must not be runtime-yielded under pressure");
+    assert!(bound, "MAGNITUDE_DRAFTER_PIN={pin}: the drafter must stay resident and bound");
+    eprintln!("MAGNITUDE_DRAFTER_PIN={pin}: idle detaches {idle_evictions}, prefix {prefix_left} of {prefix_before} bytes left");
+}
+
+#[test]
+#[ignore = "sets MAGNITUDE_DRAFTER_PIN process-wide: run alone with --ignored --test-threads 1"]
+fn drafter_pin_solo_keeps_the_drafter_under_pressure() {
+    assert_drafter_pinned("solo", "pin-solo-pressure");
+}
+
+#[test]
+#[ignore = "sets MAGNITUDE_DRAFTER_PIN process-wide: run alone with --ignored --test-threads 1"]
+fn drafter_pin_always_keeps_the_drafter_under_pressure() {
+    assert_drafter_pinned("1", "pin-always-pressure");
+}
