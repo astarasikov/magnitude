@@ -334,6 +334,15 @@ impl FeatureRef {
         })
     }
 
+    /// The leased tensor's bytes on the host, waiting for the work that
+    /// produced them (a host copy of a resume state's boundary row).
+    pub fn read_bytes(&self) -> Result<Vec<u8>, ResourceError> {
+        self.allocation
+            .tensor()?
+            .read_to_host()
+            .map_err(|error| ResourceError::Tensor(error.to_string()))
+    }
+
     /// Read the leased `[rows, width]` F32 features to the host, waiting for
     /// the work that produced them.
     pub fn read_to_host(&self) -> Result<Vec<f32>, ResourceError> {

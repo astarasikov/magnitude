@@ -45,6 +45,9 @@ use magnitude_generation::{
 
 /// Idle cache kinds protected from relief while opening a request in
 /// `Service::make_resident`.
+/// Device cache entries a refused host restore may evict before it gives up and the request prefills.
+const HOST_RESTORE_EVICTIONS: usize = 8;
+
 fn make_resident_excluded(uses_drafter: bool, needs_vision: bool) -> &'static [CacheKind] {
     match (uses_drafter, needs_vision) {
         (true, true) => &[CacheKind::Drafter, CacheKind::Vision],
@@ -90,6 +93,9 @@ use std::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct BranchPlan {
     branches: BTreeSet<usize>,
+    /// The periodic interior checkpoints among `branches` (#532): retained
+    /// on the device, never written to the host tier.
+    periodic: BTreeSet<usize>,
     awaited: Option<(RequestId, usize)>,
 }
 
@@ -467,13 +473,16 @@ struct PrefixParticipation {
     /// declared. Prefill stops at each so the cache can retain a state every
     /// later request diverging there resumes from.
     branches: BTreeSet<usize>,
+    /// The periodic interior checkpoints among the planned branch points
+    /// ([`BranchPlan::periodic`]).
+    periodic: BTreeSet<usize>,
     /// The opening boundary of the latest user turn, when declared, so
     /// retaining it tags the entry as [`CachePoint::UserBranch`].
     user_branch: Option<usize>,
 }
 
 impl PrefixParticipation {
-    fn new(branches: BTreeSet<usize>, user_branch: Option<usize>) -> Self {
+    fn new(branches: BTreeSet<usize>, periodic: BTreeSet<usize>, user_branch: Option<usize>) -> Self {
         Self {
             source: None,
             last_retained: None,
@@ -481,6 +490,7 @@ impl PrefixParticipation {
             prefill_retained: false,
             terminal_retention: TerminalRetention::Pending,
             branches,
+            periodic,
             user_branch,
         }
     }
@@ -1482,6 +1492,9 @@ struct Service<F: ProgramFamily> {
     epoch: AvailabilityEpoch,
     now: u64,
     prefix_cache: std::rc::Rc<std::cell::RefCell<PrefixCache<std::rc::Rc<ResumeState>>>>,
+    /// The host-memory tier the prefix cache spills to and restores from
+    /// (`MAGNITUDE_HOST_PREFIX_GB`, [`crate::host_prefixes`]); `None`: off.
+    host_prefixes: Option<std::rc::Rc<std::cell::RefCell<crate::host_prefixes::HostPrefixes>>>,
     /// Snapshot of prefix entry IDs currently held by live resident requests
     /// (plus any prefix actively being opened in `open_state_at`), read by the
     /// domain's synchronous `PrefixReclaimer` without borrowing `Service`.
@@ -1789,6 +1802,16 @@ impl<F: ProgramFamily> Owner<F> {
         // The OS's pressure events wake the owner, whose run reads memory.
         domain.watch_pressure(wakes.pressure());
         let prefix_cache = std::rc::Rc::new(std::cell::RefCell::new(PrefixCache::new(capacity)));
+        let host_prefixes = crate::host_prefixes::HostPrefixes::from_env()
+            .map(|host| std::rc::Rc::new(std::cell::RefCell::new(host)));
+        if let Some(host) = &host_prefixes {
+            let host = std::rc::Rc::downgrade(host);
+            prefix_cache.borrow_mut().set_spill(Box::new(move |spilled| {
+                if let Some(host) = host.upgrade() {
+                    host.borrow_mut().keep(spilled);
+                }
+            }));
+        }
         let pinned_prefixes = std::rc::Rc::new(std::cell::RefCell::new(PinnedPrefixes::default()));
         {
             let cache = std::rc::Rc::downgrade(&prefix_cache);
@@ -1816,6 +1839,7 @@ impl<F: ProgramFamily> Owner<F> {
                 epoch: AvailabilityEpoch::default(),
                 now: 0,
                 prefix_cache,
+                host_prefixes,
                 pinned_prefixes,
                 memory: BetweenFlights::new(),
                 unloaded: false,
@@ -2215,7 +2239,7 @@ impl<F: ProgramFamily> Service<F> {
                 Some((producer, through)) => Stage::AwaitingPrefix { producer, through },
                 None => Stage::NonResident(None),
             };
-            (Some(PrefixParticipation::new(plan.branches, user_branch)), stage)
+            (Some(PrefixParticipation::new(plan.branches, plan.periodic, user_branch)), stage)
         } else {
             (None, Stage::NonResident(None))
         };
@@ -2264,6 +2288,7 @@ impl<F: ProgramFamily> Service<F> {
     ) -> BranchPlan {
         let resumed = self.prefix_cache.borrow().deepest(path, bound);
         let mut branches = BTreeSet::new();
+        let mut periodic = BTreeSet::new();
         for &point in cache_points {
             if !self.prefix_cache.borrow().holds(path, point) {
                 plan_declared(&mut branches, point, resumed, path.len());
@@ -2292,6 +2317,7 @@ impl<F: ProgramFamily> Service<F> {
             let pass_tokens = chunk_rows.saturating_mul(self.domain.prompt_group_places().get());
             let stride = crate::prefix_cache::periodic_checkpoint_stride(pass_tokens);
             let cache = self.prefix_cache.borrow();
+            let before = branches.clone();
             crate::prefix_cache::plan_periodic_checkpoints(
                 &mut branches,
                 path,
@@ -2299,6 +2325,7 @@ impl<F: ProgramFamily> Service<F> {
                 stride,
                 |point| cache.holds(path, point),
             );
+            periodic = branches.difference(&before).copied().collect();
         }
         let mut deepest = self.prefix_cache.borrow().shared_boundary(path);
         // The deepest shared prefix a live peer is still prefilling toward
@@ -2361,6 +2388,7 @@ impl<F: ProgramFamily> Service<F> {
         if !worthwhile(deepest, resumed, path.len()) {
             return BranchPlan {
                 branches,
+                periodic,
                 awaited: None,
             };
         }
@@ -2370,12 +2398,14 @@ impl<F: ProgramFamily> Service<F> {
             // A peer computes this prefix now: wait for it to be cached.
             return BranchPlan {
                 branches,
+                periodic,
                 awaited: Some((producer, through)),
             };
         }
         plan_branch(&mut branches, deepest, resumed, path.len());
         BranchPlan {
             branches,
+            periodic,
             awaited: None,
         }
     }
@@ -3871,6 +3901,86 @@ impl<F: ProgramFamily> Service<F> {
 
     /// The single transition that makes a request resident: from the deepest
     /// cached prefix of its path below its resume bound, or from fresh state.
+    /// Restore the host-memory prefix `generation` resumes deepest from into
+    /// the device prefix cache when it resumes far enough beyond the device
+    /// cache's own match ([`crate::host_prefixes`]), so the lookup that
+    /// follows resumes from it. A restore the device cannot back now is
+    /// skipped: the request prefills as it would have.
+    fn restore_host_prefix(&mut self, generation: &Generation, bindings: &mut StateBindings) {
+        let Some(host) = self.host_prefixes.clone() else {
+            return;
+        };
+        let path = PrefixPath::of(generation);
+        let bound = generation.resume_bound();
+        let device = self.prefix_cache.borrow().deepest(path, bound);
+        let Some(hit) = host.borrow().best(path, bound, device) else {
+            if bound > 20_000 && device + crate::host_prefixes::HOST_RESTORE_GAIN < bound {
+                tracing::info!(
+                    prompt = bound,
+                    device_match = device,
+                    host = %host.borrow().explain(path, bound),
+                    "no host prefix restored"
+                );
+            }
+            return;
+        };
+        let started = std::time::Instant::now();
+        // Short of device memory, the device cache gives up entries no live
+        // request holds (their states have host copies, or are spilled as
+        // they go) and the restore retries, a bounded number of times.
+        let mut evicted = 0;
+        let restored = loop {
+            let Some(unchained) = self.domain.unchained(bindings) else {
+                return;
+            };
+            match self.domain.restore_resume(unchained, &hit.state) {
+                Err(magnitude_executor::DomainError::Capacity(_)) if evicted < HOST_RESTORE_EVICTIONS => {
+                    let held = self.held_entries(None);
+                    if !self.prefix_cache.borrow_mut().evict_one_excluding(&held, None) {
+                        break self.domain.restore_resume(
+                            match self.domain.unchained(bindings) {
+                                Some(unchained) => unchained,
+                                None => return,
+                            },
+                            &hit.state,
+                        );
+                    }
+                    evicted += 1;
+                    self.domain.settle_state();
+                }
+                other => break other,
+            }
+        };
+        match restored {
+            Ok(state) => {
+                match self
+                    .prefix_cache
+                    .borrow_mut()
+                    .retain_keyed(hit.key, hit.point, std::rc::Rc::new(state), hit.method)
+                {
+                    Ok(_) => {
+                        host.borrow_mut().touch(path, bound);
+                        tracing::info!(
+                            position = hit.position,
+                            device_match = device,
+                            bytes = hit.state.bytes(),
+                            evicted,
+                            restore_ms = started.elapsed().as_secs_f64() * 1e3,
+                            "prefix restored from host memory"
+                        );
+                    }
+                    Err(error) => tracing::warn!(%error, "restored host prefix not retained"),
+                }
+            }
+            Err(error) => tracing::info!(
+                position = hit.position,
+                evicted,
+                %error,
+                "host prefix not restored; the request prefills"
+            ),
+        }
+    }
+
     fn make_resident(
         &mut self,
         id: RequestId,
@@ -3915,6 +4025,9 @@ impl<F: ProgramFamily> Service<F> {
             pinned: std::rc::Rc::clone(&self.pinned_prefixes),
         };
         let open = |this: &mut Self, bindings: &mut StateBindings| {
+                if prefix {
+                    this.restore_host_prefix(&generation, bindings);
+                }
                 let Some(unchained) = this.domain.unchained(bindings) else {
                     this.pinned_prefixes.borrow_mut().opening = None;
                     return Ok(Ok(None));
@@ -5350,6 +5463,7 @@ impl<F: ProgramFamily> Service<F> {
         let live = generation.finish_reason().is_none() && generation.is_resident();
         let reached = live && prefix.branches.contains(&resident);
         let is_user_branch = prefix.user_branch == Some(resident);
+        let periodic = prefix.periodic.contains(&resident);
         let branches = &mut self.requests.get_mut(&id).unwrap().record.prefix.as_mut().unwrap().branches;
         if live {
             branches.retain(|&branch| branch > resident);
@@ -5362,7 +5476,7 @@ impl<F: ProgramFamily> Service<F> {
             } else {
                 CachePoint::Branch
             };
-            self.cache_prefix(id, point)?;
+            self.cache_prefix_to(id, point, !periodic)?;
         }
         Ok(())
     }
@@ -5373,6 +5487,13 @@ impl<F: ProgramFamily> Service<F> {
     /// read from the state then. The generation's resident position, which
     /// advanced as those chunks reconciled, is the same.
     fn cache_prefix(&mut self, id: RequestId, point: CachePoint) -> Result<(), RequestError> {
+        self.cache_prefix_to(id, point, true)
+    }
+
+    /// [`Self::cache_prefix`], writing the state through to the host tier
+    /// when `host` ([`crate::host_prefixes`]); periodic interior checkpoints
+    /// stay device-only.
+    fn cache_prefix_to(&mut self, id: RequestId, point: CachePoint, host: bool) -> Result<(), RequestError> {
         if self.domain.chain_holder() == Some(id) {
             self.domain.conclude_chain().map_err(classify_domain_error)?;
         }
@@ -5396,11 +5517,38 @@ impl<F: ProgramFamily> Service<F> {
         let method = generation
             .method_checkpoint()
             .map_err(invariant("prefix retention"))?;
+        let state = std::rc::Rc::new(state);
+        // The host copy's method checkpoint holds no device reference: its
+        // open drafter feature is read to the host while it is resident.
+        // A turn's end is rarely what the next request shares (an agent's
+        // next turn re-renders the reply), so it is copied only when the
+        // device cache drops it ([`crate::host_prefixes::HostPrefixes::keep`]);
+        // the states a next turn resumes from are written through.
+        let host = host && point != CachePoint::Terminal;
+        let through = match self.host_prefixes.as_ref().filter(|_| host) {
+            Some(host) => match method.detached(&mut *self.domain) {
+                Ok(detached) => Some((std::rc::Rc::clone(host), PrefixPath::of(generation).key(position), detached)),
+                Err(error) => {
+                    tracing::warn!(%error, "prefix not written to host memory");
+                    None
+                }
+            },
+            None => None,
+        };
         let outcome = self
             .prefix_cache
             .borrow_mut()
-            .retain(PrefixPath::of(generation), position, point, std::rc::Rc::new(state), method)
+            .retain(PrefixPath::of(generation), position, point, std::rc::Rc::clone(&state), method)
             .map_err(invariant("prefix retention"))?;
+        // Write the conversation state through to host memory while it is on
+        // the device ([`crate::host_prefixes`]), so a later drop costs no copy
+        // and loses nothing.
+        if let Some((host, key, method)) = through {
+            if outcome.id().is_some() {
+                host.borrow_mut().write_through(key, point, &state, method);
+            }
+        }
+        drop(state);
         if let Some(retained_id) = outcome.id() {
             if let Some(prefix) = self
                 .requests
@@ -6240,7 +6388,7 @@ mod timing_tests {
     #[test]
     fn only_live_work_outside_the_round_competes_with_a_queued_chunk() {
         let record = || Record {
-            prefix: Some(PrefixParticipation::new(BTreeSet::new(), None)),
+            prefix: Some(PrefixParticipation::new(BTreeSet::new(), BTreeSet::new(), None)),
             ..super::front_rows_tests::record()
         };
         let request = |stage| Request {

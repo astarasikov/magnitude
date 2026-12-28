@@ -4,7 +4,7 @@ processes (the same scenarios the functional checks assert on, measured and prin
     cd inference/evaluation
     uv run --no-project python references/functional/demo.py --base /path/installs/upstream --fix /path/installs/patched [WHAT...]
 
-WHAT (default: all): patch2 patch3 patch5 patch6 patch7 overall
+WHAT (default: all): patch2 patch3 patch5 patch6 patch7 patch8 patch9 overall
     patch2   MAGNITUDE_PREFIX_SCALE=4 vs unset: 4 concurrent sessions, wall, tokens re-prefilled, turns cached
     patch3   MAGNITUDE_EVENT_POLL_US=0 vs unset: median draft+verify round
     patch5   upstream vs patched: HTTP status of a 1500-exchange agent request with name-less tool results, and the
@@ -13,6 +13,9 @@ WHAT (default: all): patch2 patch3 patch5 patch6 patch7 overall
              (6 runs each) and the instance regression test (needs a clean checkout of the patch branch; ~30 min)
     patch7   MAGNITUDE_TUNING_BUDGET_S=606 vs unset, each without stored search results (the user's are moved aside and
              restored): cold 158K prefill (the 606 side searches on its load, ~11 min)
+    patch8   MAGNITUDE_HOST_PREFIX_GB=40 vs unset: a 90K conversation pushed out by three others, its next turn's
+             time to first token and the facts it retrieves (restored from host memory vs re-prefilled)
+    patch9   MAGNITUDE_MAX_ACTIVE=1 vs unset: first token and end of three concurrent requests
     overall  upstream with its defaults vs patched with the recommended env: cold prefill and decode at 158K and
              25K, follow-up time to first token, median round cost, drafter yields (the performance summary)
 Each scenario stops any running Magnitude service and leaves it stopped. ~2 h for all on an RTX 5080."""
@@ -26,7 +29,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-RECOMMENDED = {"MAGNITUDE_PREFIX_SCALE": "4", "MAGNITUDE_EVENT_POLL_US": "0", "MAGNITUDE_TUNING_BUDGET_S": "606"}
+RECOMMENDED = {"MAGNITUDE_PREFIX_SCALE": "4", "MAGNITUDE_EVENT_POLL_US": "0", "MAGNITUDE_TUNING_BUDGET_S": "606",
+               "MAGNITUDE_HOST_PREFIX_GB": "40", "MAGNITUDE_MAX_ACTIVE": "1"}
 
 
 def table(title: str, rows: list[tuple[str, object, object]]) -> None:
@@ -100,6 +104,25 @@ def patch7() -> None:
         ("cold prefill, tok/s", round(before), round(after))])
 
 
+def patch8() -> None:
+    from test_patch8_host_prefix import found, second_turn
+    before, _, codes = second_turn()
+    after, restored, _ = second_turn(MAGNITUDE_HOST_PREFIX_GB="40")
+    table("patch 8: MAGNITUDE_HOST_PREFIX_GB=40 (a ~90K conversation after three others, same build)", [
+        ("second turn: time to first token, s", round(before["ttft"], 1), round(after["ttft"], 1)),
+        ("prompt tokens served from cache", before["cached"], after["cached"]),
+        ("host restores", 0, restored),
+        ("facts retrieved (of 4)", len(found(before, codes)), len(found(after, codes)))])
+
+
+def patch9() -> None:
+    from test_patch9_max_active import overlaps, three_at_once
+    before, after = three_at_once(), three_at_once(MAGNITUDE_MAX_ACTIVE="1")
+    table("patch 9: MAGNITUDE_MAX_ACTIVE=1 (three concurrent ~16K requests, same build)", [
+        ("requests overlapping the previous one", overlaps(before), overlaps(after)),
+        ("last request done after, s", round(before[-1][1], 1), round(after[-1][1], 1))])
+
+
 def overall() -> None:
     from service import chat, install, serve
     from synth import corpus
@@ -141,7 +164,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--base", required=True, help="upstream installation snapshot")
     parser.add_argument("--fix", required=True, help="patched installation snapshot")
-    parser.add_argument("what", nargs="*", default=["patch2", "patch3", "patch5", "patch6", "patch7", "overall"])
+    parser.add_argument("what", nargs="*", default=["patch2", "patch3", "patch5", "patch6", "patch7", "patch8", "patch9", "overall"])
     args = parser.parse_args()
     os.environ["MAGNITUDE_FUNCTIONAL_BASE"], os.environ["MAGNITUDE_FUNCTIONAL_FIX"] = args.base, args.fix
     for what in args.what:

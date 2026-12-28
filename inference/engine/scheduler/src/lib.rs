@@ -5,6 +5,7 @@
 //! in composition crates above this boundary.
 
 pub mod domain;
+mod host_prefixes;
 pub mod owner;
 pub mod policy;
 pub mod prefix_cache;

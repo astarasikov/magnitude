@@ -313,7 +313,7 @@ impl PrefixKey {
     }
 
     /// Whether `self` is an exact numerical prefix of `longer`.
-    fn is_prefix_of(&self, longer: &Self) -> bool {
+    pub(crate) fn is_prefix_of(&self, longer: &Self) -> bool {
         #[cfg(test)]
         PREFIX_KEY_COMPARISONS.with(|c| c.set(c.get() + 1));
         let position = self.tokens.len();
@@ -410,7 +410,7 @@ impl<'a> PrefixPath<'a> {
     }
 
     /// Snapshot the exact numerical prefix identity ending at `position`.
-    fn key(&self, position: usize) -> PrefixKey {
+    pub(crate) fn key(&self, position: usize) -> PrefixKey {
         PrefixKey {
             partition: self.partition.cloned(),
             tokens: self.tokens().take(position).copied().collect(),
@@ -573,6 +573,16 @@ impl RetainOutcome {
     }
 }
 
+/// An entry the cache dropped for capacity (memory relief, its entry
+/// bound or the workload it holds): its path key, point, state and method,
+/// for a lower tier to keep ([`PrefixCache::set_spill`]).
+pub struct SpilledPrefix<S> {
+    pub key: PrefixKey,
+    pub point: CachePoint,
+    pub state: S,
+    pub method: MethodCheckpoint,
+}
+
 pub struct CachedPrefix<S> {
     id: u64,
     point: CachePoint,
@@ -614,6 +624,18 @@ impl<S> CachedPrefix<S> {
     pub fn position(&self) -> usize {
         self.key.position()
     }
+
+    pub const fn key(&self) -> &PrefixKey {
+        &self.key
+    }
+
+    pub const fn point(&self) -> CachePoint {
+        self.point
+    }
+
+    pub const fn last_use(&self) -> u64 {
+        self.last_use
+    }
 }
 
 /// Thread-confined prefix cache. States are owned by the cache; a hit only
@@ -627,6 +649,9 @@ pub struct PrefixCache<S> {
     /// Every lookup the cache answered, hit or miss.
     lookups: u64,
     entries: Vec<CachedPrefix<S>>,
+    /// Where entries dropped for capacity go ([`Self::set_spill`]); unset,
+    /// they are dropped.
+    spill: Option<Box<dyn FnMut(SpilledPrefix<S>)>>,
     /// Cached IDs of [`Self::conversation_checkpoints`] (at most 3),
     /// recomputed only on `push_entry`, `remove_entry`, and `evict_all`.
     checkpoints: [u64; 3],
@@ -646,6 +671,7 @@ impl<S> PrefixCache<S> {
             next_id: 1,
             lookups: 0,
             entries: Vec::new(),
+            spill: None,
             checkpoints: [0; 3],
             checkpoints_len: 0,
         }
@@ -669,6 +695,51 @@ impl<S> PrefixCache<S> {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Hand every entry dropped for capacity to `spill` instead of dropping
+    /// it: eviction under memory relief, beyond the entry bound, or beyond
+    /// the workload. Entries removed because a request failed with them,
+    /// and [`Self::evict_all`], are never spilled.
+    pub fn set_spill(&mut self, spill: Box<dyn FnMut(SpilledPrefix<S>)>) {
+        self.spill = Some(spill);
+    }
+
+    /// The cached states.
+    pub fn states(&self) -> impl Iterator<Item = &S> {
+        self.entries.iter().map(|entry| &entry.state)
+    }
+
+    /// Whether an entry with exactly `key` is cached.
+    pub fn contains_key(&self, key: &PrefixKey) -> bool {
+        self.entries.iter().any(|entry| !entry.tainted && &entry.key == key)
+    }
+
+    /// The cached entries (tainted ones included).
+    pub fn entries(&self) -> impl Iterator<Item = &CachedPrefix<S>> {
+        self.entries.iter()
+    }
+
+    /// Remove entry `id` outright (no spill): a lower tier's own policy
+    /// dropping it. Returns whether it was cached.
+    pub fn remove_id(&mut self, id: u64) -> bool {
+        match self.entries.iter().position(|entry| entry.id == id) {
+            Some(index) => {
+                self.remove_entry(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Count a use of entry `id` now (its least-recently-used order).
+    pub fn touch_id(&mut self, id: u64) {
+        let Ok(last_use) = self.tick() else {
+            return;
+        };
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.last_use = last_use;
+        }
     }
 }
 
@@ -707,6 +778,40 @@ impl<S: PrefixState> PrefixCache<S> {
     pub fn peek(&self, path: PrefixPath, bound: usize) -> Option<(&CachedPrefix<S>, usize)> {
         let (index, position) = self.best(path, bound)?;
         Some((&self.entries[index], position))
+    }
+
+    /// Why the entries sharing most of `path` are not resumed from (a miss's
+    /// diagnosis): per entry, deepest shared first, its position, point, the
+    /// rows `path` shares with it and the first rule it fails, if any.
+    pub fn explain(&self, path: PrefixPath, bound: usize, count: usize) -> Vec<(usize, CachePoint, usize, &'static str)> {
+        let mut entries = self
+            .entries
+            .iter()
+            .filter(|entry| !entry.tainted)
+            .map(|entry| (entry, path.shared_boundary(&entry.key)))
+            .collect::<Vec<_>>();
+        // Entries ending inside the shared part first (the ones a lookup could
+        // resume from), deepest first; then the rest by rows shared.
+        entries.sort_by_key(|&(entry, shared)| (shared < entry.position(), std::cmp::Reverse(entry.position().min(shared))));
+        entries
+            .into_iter()
+            .take(count)
+            .map(|(entry, shared)| {
+                let position = entry.position();
+                let reason = if shared < position {
+                    "diverges inside the entry"
+                } else if position >= bound {
+                    "at or past the resume bound"
+                } else if position < self.thresholds.min_prefix_hit {
+                    "below the minimum hit"
+                } else if !entry.method.resumes(path.method, position, path.tokens().nth(position).copied()) {
+                    "method checkpoint does not resume this path"
+                } else {
+                    "resumable"
+                };
+                (position, entry.point, shared, reason)
+            })
+            .collect()
     }
 
     /// The position [`Self::lookup`] would resume `path` at, or zero,
@@ -830,10 +935,21 @@ impl<S> PrefixCache<S> {
         if position == 0 || !path.exact_boundary(position) {
             return Err("a cached prefix must end at an exact boundary of its path".into());
         }
-        if self.capacity.max_entries == 0 {
+        self.retain_keyed(path.key(position), point, state, method)
+    }
+
+    /// [`Self::retain`] for a path key taken earlier (an entry moving between
+    /// tiers, see [`SpilledPrefix`]).
+    pub fn retain_keyed(
+        &mut self,
+        key: PrefixKey,
+        point: CachePoint,
+        state: S,
+        method: MethodCheckpoint,
+    ) -> Result<RetainOutcome, String> {
+        if self.capacity.max_entries == 0 || key.position() == 0 {
             return Ok(RetainOutcome::Skipped);
         }
-        let key = path.key(position);
         let compatibility = method.compatibility();
         if let Some(existing) = self
             .entries
@@ -1056,7 +1172,7 @@ impl<S> PrefixCache<S> {
         let unused = self.victim(|entry| eligible(entry) && !held.contains(&entry.id));
         match unused.or_else(|| self.victim(eligible)) {
             Some(index) => {
-                self.remove_entry(index);
+                self.evict_entry(index);
                 true
             }
             None => false,
@@ -1097,7 +1213,7 @@ impl<S> PrefixCache<S> {
         let Some(index) = self.unspared(held) else {
             return false;
         };
-        self.remove_entry(index);
+        self.evict_entry(index);
         true
     }
 
@@ -1190,7 +1306,7 @@ impl<S> PrefixCache<S> {
     /// Remove `self.entries[index]` and re-parent any remaining entry whose
     /// `fallback_id` was the removed entry directly to its equal-key sibling
     /// or its own fallback (zero prefix rescans because prefixes form a tree).
-    fn remove_entry(&mut self, index: usize) {
+    fn remove_entry(&mut self, index: usize) -> CachedPrefix<S> {
         let min_hit = self.thresholds.min_prefix_hit;
         let removed = self.entries.remove(index);
         // When a deeper checkpoint is evicted, future lookups that would have
@@ -1227,6 +1343,21 @@ impl<S> PrefixCache<S> {
             }
         }
         self.refresh_checkpoints();
+        removed
+    }
+
+    /// Remove `self.entries[index]` for capacity, handing it to the spill
+    /// when one is set ([`Self::set_spill`]).
+    fn evict_entry(&mut self, index: usize) {
+        let removed = self.remove_entry(index);
+        if let Some(spill) = self.spill.as_mut() {
+            spill(SpilledPrefix {
+                key: removed.key,
+                point: removed.point,
+                state: removed.state,
+                method: removed.method,
+            });
+        }
     }
 
     /// The checkpoints the plan charges the most recently cached
@@ -1298,7 +1429,7 @@ impl<S> PrefixCache<S> {
         let Some(index) = self.victim(|entry| entry.id != keep) else {
             return false;
         };
-        self.remove_entry(index);
+        self.evict_entry(index);
         true
     }
 

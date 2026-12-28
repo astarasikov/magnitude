@@ -47,4 +47,20 @@ for entry in "${PATCHES[@]}"; do
   done
 done
 git checkout -q HEAD -- .
-echo; echo "== summary (before must fail, after must pass)"; printf '%s\n' "${summary[@]}"
+# Regression tests run on the patched code only: new API with no upstream counterpart (host tier), or a scenario
+# upstream no longer fails (the drafter pin's pressure scenario: its evidence is the concurrent workload).
+REGRESSION=(
+  "1-drafter-pin|-p magnitude-executor --lib -- drafter_pin --include-ignored --test-threads 1"
+  "8-host-tier-state|-p magnitude-state --lib -- host_tests"
+)
+for entry in "${REGRESSION[@]}"; do
+  IFS='|' read -r name args <<< "$entry"
+  [[ "$name" =~ ${ONLY:-.} ]] || continue
+  (cd inference && timeout 2400 cargo test --release -q $args) > "$OUT/$name-regression.log" 2>&1
+  code=$?
+  result=$(grep -E '^test result' "$OUT/$name-regression.log" | tail -1 | sed -E 's/test result: (\w+)\. ([0-9]+) passed; ([0-9]+) failed.*/\1 \2 passed \3 failed/')
+  [ -n "$result" ] || result="did not build/run (exit $code)"
+  summary+=("$(printf '%-18s %-6s exit %-3s %s' "$name" "head" "$code" "$result")")
+  echo "${summary[-1]}"
+done
+echo; echo "== summary (before must fail, after must pass; head = regression, must pass)"; printf '%s\n' "${summary[@]}"

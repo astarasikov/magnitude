@@ -155,6 +155,77 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         })
     }
 
+    /// A boundary row holding `bytes` (a host copy of one, see
+    /// [`super::HostResume`]), allocated as [`Self::allocate_boundary`] does.
+    fn allocate_boundary_from(&mut self, bytes: &[u8]) -> Result<FeatureRef, DomainError> {
+        let head = self.definition.head.as_ref();
+        let decoder = &self.definition.decoder;
+        let width = head.map_or(decoder.hidden, |head| head.conditioning_width(decoder));
+        let element = if head.is_some_and(|head| head.residual_conditioning()) {
+            seismic::Element::f32()
+        } else {
+            seismic::Element::dense(crate::planning::activation_dtype(decoder.activation_dtype))
+        };
+        let size = self.head_conditioning_bytes() as u64;
+        let changes = self.resources.ledgers().changes().clone();
+        changes.change(|keeping| {
+            let mut held = self.claim_growth(
+                &keeping.claims(),
+                crate::memory::ledger::CommittedKind::Component,
+                crate::memory::ClaimDemand { device: size, ..Default::default() },
+            )?;
+            let device = self.domain.device();
+            let split_host = self.resources.ledgers().has_separate_host();
+            let tensor = held
+                .allocate(device, |charges| Tensor::from_host(charges, element, &[1, width], bytes))
+                .map_err(|error| feature_allocation_error(error, split_host))?;
+            self.domain
+                .publish_features(tensor, held.into_claims())
+                .map_err(|error| DomainError::Input(error.to_string()))
+        })
+    }
+
+    /// Make `host` a resume state again: back its rows in both stores
+    /// through the growth a launch takes ([`Self::grant_state_growth`], with
+    /// its relief order), claim and write them, and settle the slabs, where
+    /// rows no request holds read as [`CacheKind::Prefix`]. The caller
+    /// retains the result in its prefix cache like a state it saved.
+    pub fn restore_resume(
+        &mut self,
+        mut unchained: Unchained<'_>,
+        host: &super::HostResume,
+    ) -> Result<super::ResumeState, DomainError> {
+        if host.head.is_some() != self.head_store.is_some() {
+            return Err(DomainError::Input("a host prefix's drafter state does not match this load".into()));
+        }
+        // Each store's rows are claimed right after its growth: grown slabs
+        // no row holds yet are spare, and the next ledger change (the other
+        // store's growth, the boundary row) would reclaim them.
+        let target_demands = self.target_store.restore_demands(&host.target);
+        self.grant_state_growth(unchained.bindings(), false, &target_demands, &[], 0)?;
+        let target = self.change_state(|this, _| this.target_store.restore_from_host(&host.target))?;
+        let head = match (&host.head, self.head_store.clone()) {
+            (Some(head), Some(store)) => {
+                let head_demands = store.restore_demands(head);
+                self.grant_state_growth(unchained.bindings(), true, &head_demands, &[], 0)?;
+                Some(self.change_state(|_, _| store.restore_from_host(head))?)
+            }
+            _ => None,
+        };
+        let boundary = host
+            .boundary
+            .as_deref()
+            .map(|bytes| self.allocate_boundary_from(bytes))
+            .transpose()?;
+        Ok(super::ResumeState {
+            target,
+            head,
+            features: BTreeMap::new(),
+            boundary,
+            tokens: host.tokens.clone(),
+        })
+    }
+
     /// Whether no request is open: only then may the drafter head component,
     /// which open requests' steps draft with, be released.
     pub(super) fn optional_idle(&self) -> bool {

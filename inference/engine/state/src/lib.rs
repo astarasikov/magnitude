@@ -2735,7 +2735,19 @@ impl StateStore {
     }
 
     pub fn history_planes(&self) -> Result<Vec<PlaneBuffer>, Error> {
-        self.backing.borrow_mut().history.views_or_build(|slabs| {
+        self.planes_in(&mut self.backing.borrow_mut())
+    }
+
+    /// [`Self::history_planes`], or `None` while the store's backing is
+    /// borrowed (a caller inside one of the store's own operations, such as
+    /// a reclaim that runs while it grows).
+    fn try_history_planes(&self) -> Option<Result<Vec<PlaneBuffer>, Error>> {
+        let mut backing = self.backing.try_borrow_mut().ok()?;
+        Some(self.planes_in(&mut backing))
+    }
+
+    fn planes_in(&self, backing: &mut StoreBacking) -> Result<Vec<PlaneBuffer>, Error> {
+        backing.history.views_or_build(|slabs| {
             let mut views = Vec::new();
             for (index, (domain, history)) in self.domains.iter().zip(slabs).enumerate() {
                 let planes =
@@ -3356,8 +3368,344 @@ fn install_commit(
     state.trim();
 }
 
+/// A checkpoint's history rows copied to host memory
+/// ([`StateCheckpoint::to_host`]): per stored domain, its logical start and,
+/// for each of the domain's planes, the bytes of the rows `[start, position)`
+/// in logical order. It holds no device row, so it outlives the checkpoint,
+/// and restores into a store of the same layout
+/// ([`StateStore::restore_from_host`]) as a checkpoint at the same position.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HostCheckpoint {
+    position: usize,
+    history_start: usize,
+    domains: Vec<HostDomainRows>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct HostDomainRows {
+    start: usize,
+    rows: usize,
+    planes: Vec<HostPlane>,
+}
+
+/// A plane's rows in host memory, in logical order, as shared segments: a copy
+/// extending an earlier one holds ranges of the earlier copy's buffers for the
+/// rows it reuses, so reusing costs neither a copy nor memory. Each buffer is
+/// charged once however many copies share it ([`HostCheckpoint::buffers`]).
+#[derive(Debug, Default, Clone)]
+struct HostPlane {
+    segments: Vec<HostSegment>,
+}
+
+#[derive(Debug, Clone)]
+struct HostSegment {
+    buffer: std::sync::Arc<Vec<u8>>,
+    range: std::ops::Range<usize>,
+}
+
+impl HostSegment {
+    fn bytes(&self) -> &[u8] {
+        &self.buffer[self.range.clone()]
+    }
+}
+
+impl HostPlane {
+    fn len(&self) -> usize {
+        self.segments.iter().map(|segment| segment.range.len()).sum()
+    }
+
+    fn push(&mut self, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            let range = 0..bytes.len();
+            self.segments.push(HostSegment {
+                buffer: std::sync::Arc::new(bytes),
+                range,
+            });
+        }
+    }
+
+    /// Its first `length` bytes, sharing its buffers.
+    fn prefix(&self, length: usize) -> Self {
+        let mut prefix = Self::default();
+        let mut left = length;
+        for segment in &self.segments {
+            if left == 0 {
+                break;
+            }
+            let take = left.min(segment.range.len());
+            prefix.segments.push(HostSegment {
+                buffer: segment.buffer.clone(),
+                range: segment.range.start..segment.range.start + take,
+            });
+            left -= take;
+        }
+        prefix
+    }
+
+    /// Hand `write` its bytes in consecutive pieces of the given lengths, each
+    /// contiguous: a range of one buffer where one holds the piece, else
+    /// gathered.
+    fn write_pieces(
+        &self,
+        lengths: impl IntoIterator<Item = usize>,
+        mut write: impl FnMut(usize, &[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut segments = self.segments.iter();
+        let mut current: &[u8] = &[];
+        for (index, length) in lengths.into_iter().enumerate() {
+            while current.is_empty() && length > 0 {
+                current = segments.next().expect("a host plane holds the bytes its rows need").bytes();
+            }
+            if current.len() >= length {
+                let (piece, rest) = current.split_at(length);
+                write(index, piece)?;
+                current = rest;
+                continue;
+            }
+            let mut gathered = Vec::with_capacity(length);
+            while gathered.len() < length {
+                if current.is_empty() {
+                    current = segments.next().expect("a host plane holds the bytes its rows need").bytes();
+                }
+                let take = (length - gathered.len()).min(current.len());
+                gathered.extend_from_slice(&current[..take]);
+                current = &current[take..];
+            }
+            write(index, &gathered)?;
+        }
+        Ok(())
+    }
+}
+
+impl PartialEq for HostPlane {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len()
+            && self
+                .segments
+                .iter()
+                .flat_map(|segment| segment.bytes().iter())
+                .eq(other.segments.iter().flat_map(|segment| segment.bytes().iter()))
+    }
+}
+
+impl Eq for HostPlane {}
+
+impl HostCheckpoint {
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    /// The host buffers holding its rows, each with its size: what it keeps
+    /// alive, shared with any other copy that reuses the same buffers. A tier
+    /// charges each buffer once over all its copies.
+    pub fn buffers(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.domains
+            .iter()
+            .flat_map(|domain| &domain.planes)
+            .flat_map(|plane| &plane.segments)
+            .map(|segment| (std::sync::Arc::as_ptr(&segment.buffer) as usize, segment.buffer.len()))
+    }
+
+    /// Host bytes the rows occupy (counting rows shared with another copy).
+    pub fn bytes(&self) -> u64 {
+        self.domains
+            .iter()
+            .flat_map(|domain| &domain.planes)
+            .map(|plane| plane.len() as u64)
+            .sum()
+    }
+}
+
+/// `[start, start + count)` of a plane's logical rows, cut where a slab
+/// ends: each piece lies in one backing slab.
+fn slab_pieces(start: usize, count: usize, slab_rows: usize) -> impl Iterator<Item = (u64, u64)> {
+    let end = start + count;
+    let mut at = start;
+    std::iter::from_fn(move || {
+        if at >= end {
+            return None;
+        }
+        let piece_end = end.min((at / slab_rows + 1) * slab_rows);
+        let piece = (at as u64, piece_end as u64);
+        at = piece_end;
+        Some(piece)
+    })
+}
+
+impl StateCheckpoint {
+    /// Copy this checkpoint's history rows to host memory. `Ok(None)` when it
+    /// cannot be carried that way: a store with recurrent components (its
+    /// bank and tape are device state beyond the rows), or a store whose
+    /// backing is borrowed at the moment (a caller inside one of the store's
+    /// own operations), so the caller keeps its present behaviour.
+    pub fn to_host(&self) -> Result<Option<HostCheckpoint>, Error> {
+        self.to_host_extending(None)
+    }
+
+    /// [`Self::to_host`], reusing `base`'s bytes where this checkpoint's
+    /// history extends it: a `Token` domain's rows are one per position from
+    /// the same start, so a checkpoint of a longer path over the same tokens
+    /// holds `base`'s rows first and only the rows past them are read from
+    /// the device. Other domains (windows, blocks) are read whole. `base`
+    /// must be a host copy of a checkpoint whose path this one's extends.
+    pub fn to_host_extending(&self, base: Option<&HostCheckpoint>) -> Result<Option<HostCheckpoint>, Error> {
+        let snapshot = &self.snapshot;
+        let store = &snapshot.store;
+        if store.has_recurrent_components() || snapshot.tape != 0 {
+            return Ok(None);
+        }
+        let Some(planes) = store.try_history_planes() else {
+            return Ok(None);
+        };
+        let planes = planes?;
+        let base = base.filter(|base| base.position <= snapshot.position && base.domains.len() == snapshot.domains.len());
+        let mut domains = Vec::with_capacity(snapshot.domains.len());
+        for (index, history) in snapshot.domains.iter().enumerate() {
+            let ranges = history.claims.ranges();
+            let rows = ranges.iter().map(|&(_, count)| count).sum::<usize>();
+            let own = planes.iter().filter(|plane| plane.domain.0 == index).collect::<Vec<_>>();
+            let reused = base
+                .map(|base| &base.domains[index])
+                .filter(|reused| {
+                    store.domains[index].kind == HistoryDomainKind::Token
+                        && reused.start == history.start
+                        && reused.rows <= rows
+                        && reused.planes.len() == own.len()
+                        && own
+                            .iter()
+                            .zip(&reused.planes)
+                            .all(|(plane, bytes)| bytes.len() == reused.rows * plane.row_bytes)
+                });
+            // Whole pages only, short of the base's last one: the rows of a
+            // page still filling when the base was copied are not final
+            // (a restore from such a splice decoded differently).
+            let page_rows = store.domains[index].page_rows.max(1);
+            let skip = reused.map_or(0, |reused| (reused.rows / page_rows).saturating_sub(1) * page_rows);
+            let fresh = ranges_from(&ranges, 0, skip);
+            let mut copied = Vec::with_capacity(own.len());
+            for (plane_index, plane) in own.iter().enumerate() {
+                let mut bytes = match reused {
+                    Some(reused) => reused.planes[plane_index].prefix(skip * plane.row_bytes),
+                    None => HostPlane::default(),
+                };
+                for &(start, count) in &fresh {
+                    for (from, to) in slab_pieces(start, count, plane.slab_rows as usize) {
+                        bytes.push(plane.buffer.physical_slab_slice(from, to)?.read_to_host()?);
+                    }
+                }
+                if bytes.len() != rows * plane.row_bytes {
+                    return Err(Error::Request(format!(
+                        "a plane of domain {index} holds {} bytes for {rows} rows of {} bytes",
+                        bytes.len(),
+                        plane.row_bytes
+                    )));
+                }
+                copied.push(bytes);
+            }
+            domains.push(HostDomainRows {
+                start: history.start,
+                rows,
+                planes: copied,
+            });
+        }
+        Ok(Some(HostCheckpoint {
+            position: snapshot.position,
+            history_start: snapshot.history_start,
+            domains,
+        }))
+    }
+}
+
+impl StateStore {
+    /// What restoring `host` claims of this store: per stored domain, the
+    /// page demand of its rows as a new history. Its owner backs them
+    /// before [`Self::restore_from_host`] claims them.
+    pub fn restore_demands(&self, host: &HostCheckpoint) -> Vec<RowDemand> {
+        let tails = vec![Tail::New; self.domains.len()];
+        let counts = host.domains.iter().map(|domain| domain.rows).collect::<Vec<_>>();
+        if counts.len() != self.domains.len() {
+            return Vec::new();
+        }
+        self.demands(&tails, &counts)
+    }
+
+    /// A checkpoint of this store at `host`'s position holding `host`'s rows:
+    /// fresh rows claimed per domain (backed beforehand, see
+    /// [`Self::restore_demands`]) and written from host memory. Refused when
+    /// the layout differs from the store `host` was taken from (domains,
+    /// planes, row sizes) or the store has recurrent components.
+    pub fn restore_from_host(self: &Rc<Self>, host: &HostCheckpoint) -> Result<StateCheckpoint, Error> {
+        if self.has_recurrent_components() {
+            return Err(Error::Request("a store with recurrent components restores no host checkpoint".into()));
+        }
+        if host.domains.len() != self.domains.len() {
+            return Err(Error::HistoryDomains {
+                count: host.domains.len(),
+            });
+        }
+        let planes = self.history_planes()?;
+        for (index, (domain, rows)) in self.domains.iter().zip(&host.domains).enumerate() {
+            let own = planes.iter().filter(|plane| plane.domain.0 == index).collect::<Vec<_>>();
+            let expected = domain
+                .kind
+                .checkpoint_rows(host.position)?
+                .min(host.position.saturating_sub(rows.start));
+            if own.len() != rows.planes.len()
+                || rows.rows != expected
+                || own
+                    .iter()
+                    .zip(&rows.planes)
+                    .any(|(plane, bytes)| bytes.len() != rows.rows * plane.row_bytes)
+            {
+                return Err(Error::Request(format!(
+                    "host checkpoint domain {index} does not match this store's layout"
+                )));
+            }
+        }
+        let tails = vec![Tail::New; self.domains.len()];
+        let counts = host.domains.iter().map(|domain| domain.rows).collect::<Vec<_>>();
+        let claims = self.reserve_rows(&tails, &counts)?;
+        for (index, (rows, claims)) in host.domains.iter().zip(&claims).enumerate() {
+            let ranges = claims.ranges();
+            for (plane, bytes) in planes.iter().filter(|plane| plane.domain.0 == index).zip(&rows.planes) {
+                let targets = ranges
+                    .iter()
+                    .flat_map(|&(start, count)| slab_pieces(start, count, plane.slab_rows as usize))
+                    .collect::<Vec<_>>();
+                let lengths = targets.iter().map(|&(from, to)| (to - from) as usize * plane.row_bytes).collect::<Vec<_>>();
+                bytes.write_pieces(lengths, |index, piece| {
+                    let (from, to) = targets[index];
+                    plane.buffer.physical_slab_slice(from, to)?.write_from_host(piece)?;
+                    Ok(())
+                })?;
+            }
+        }
+        let domains = host
+            .domains
+            .iter()
+            .zip(claims)
+            .map(|(rows, claims)| DomainHistory {
+                start: rows.start,
+                claims,
+            })
+            .collect();
+        Ok(StateCheckpoint {
+            snapshot: HistorySnapshot {
+                store: self.clone(),
+                position: host.position,
+                history_start: host.history_start,
+                domains,
+                bank: self.zero_seed.clone(),
+                tape: 0,
+            },
+        })
+    }
+}
+
 #[cfg(test)]
 mod domain_tests;
+#[cfg(test)]
+mod host_tests;
 
 /// The granule the tests' own pools open at, and the one their geometries
 /// are figured in: 64 MiB, which every slab of their banks and history

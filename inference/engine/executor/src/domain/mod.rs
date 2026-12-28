@@ -1030,6 +1030,103 @@ impl ResumeState {
     }
 }
 
+/// A [`ResumeState`] copied to host memory ([`ResumeState::to_host`]): both
+/// lanes' history rows, the boundary row's bytes and the tokens. It holds no
+/// device memory; [`ExecutorDomain::restore_resume`] makes it a resume state
+/// again. Only text prefixes are carried: a state conditioning on image
+/// features stays device-only.
+pub struct HostResume {
+    pub(super) target: magnitude_state::HostCheckpoint,
+    pub(super) head: Option<magnitude_state::HostCheckpoint>,
+    pub(super) boundary: Option<Vec<u8>>,
+    pub(super) tokens: Rc<[crate::TokenId]>,
+}
+
+impl HostResume {
+    pub fn position(&self) -> usize {
+        self.target.position()
+    }
+
+    /// The host buffers it keeps alive, each with its size; buffers shared
+    /// with another host copy appear in both, so a tier charges each once.
+    pub fn buffers(&self) -> Vec<(usize, usize)> {
+        let mut buffers = self.target.buffers().collect::<Vec<_>>();
+        if let Some(head) = &self.head {
+            buffers.extend(head.buffers());
+        }
+        if let Some(boundary) = &self.boundary {
+            buffers.push((boundary.as_ptr() as usize, boundary.len()));
+        }
+        buffers
+    }
+
+    /// Host bytes it occupies (counting rows shared with another copy).
+    pub fn bytes(&self) -> u64 {
+        self.target.bytes()
+            + self.head.as_ref().map_or(0, magnitude_state::HostCheckpoint::bytes)
+            + self.boundary.as_ref().map_or(0, |bytes| bytes.len() as u64)
+    }
+}
+
+impl ResumeState {
+    /// Copy this state to host memory. `None` when it cannot be carried
+    /// there: image features, a lane holding recurrent state, a store busy at
+    /// the moment (see [`magnitude_state::StateCheckpoint::to_host`]) or a
+    /// failed read; the caller then drops it as before.
+    pub fn to_host(&self) -> Option<HostResume> {
+        self.to_host_extending(None)
+    }
+
+    /// [`Self::to_host`], reusing `base`'s bytes for the rows this state's
+    /// history shares with it (`base` is a host copy of a state whose path
+    /// this one's extends, see
+    /// [`magnitude_state::StateCheckpoint::to_host_extending`]): a
+    /// conversation's next turn copies only its new rows.
+    pub fn to_host_extending(&self, base: Option<&HostResume>) -> Option<HostResume> {
+        if !self.features.is_empty() {
+            return None;
+        }
+        let copied = (|| -> Result<Option<HostResume>, String> {
+            let Some(target) = self
+                .target
+                .to_host_extending(base.map(|base| &base.target))
+                .map_err(|error| format!("{error:?}"))?
+            else {
+                return Ok(None);
+            };
+            let head = match &self.head {
+                Some(head) => match head
+                    .to_host_extending(base.and_then(|base| base.head.as_ref()))
+                    .map_err(|error| format!("{error:?}"))?
+                {
+                    Some(head) => Some(head),
+                    None => return Ok(None),
+                },
+                None => None,
+            };
+            let boundary = self
+                .boundary
+                .as_ref()
+                .map(FeatureRef::read_bytes)
+                .transpose()
+                .map_err(|error| error.to_string())?;
+            Ok(Some(HostResume {
+                target,
+                head,
+                boundary,
+                tokens: self.tokens.clone(),
+            }))
+        })();
+        match copied {
+            Ok(host) => host,
+            Err(error) => {
+                tracing::warn!(%error, position = self.position(), "prefix not copied to host memory");
+                None
+            }
+        }
+    }
+}
+
 /// How urgently the domain's memory state asks for timed re-reads when idle
 /// between flights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

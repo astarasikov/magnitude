@@ -4702,9 +4702,24 @@ impl DrafterPin {
     }
 }
 
-/// The pin in force: `MAGNITUDE_DRAFTER_PIN` (read each time, so a service picks it up at start).
+/// The pin in force: `MAGNITUDE_DRAFTER_PIN` (read each time, so a service picks it up at start), or
+/// with it unset `Always` when the host prefix tier is on (`MAGNITUDE_HOST_PREFIX_GB` > 0, see [`pin_for`]).
 pub(crate) fn drafter_pin() -> DrafterPin {
-    DrafterPin::parse(std::env::var("MAGNITUDE_DRAFTER_PIN").ok().as_deref())
+    pin_for(
+        std::env::var("MAGNITUDE_DRAFTER_PIN").ok().as_deref(),
+        std::env::var("MAGNITUDE_HOST_PREFIX_GB").ok().as_deref(),
+    )
+}
+
+/// The pin `pin` asks for, or with none asked for `Always` when a host prefix tier of `host_gb` GiB is on:
+/// prefixes the device drops then come back from host memory in well under a second, while a yielded drafter
+/// halves decode until it returns, so memory pressure takes prefixes, never the drafter.
+pub(crate) fn pin_for(pin: Option<&str>, host_gb: Option<&str>) -> DrafterPin {
+    match pin.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => DrafterPin::parse(Some(value)),
+        None if host_gb.and_then(|gb| gb.trim().parse::<f64>().ok()).is_some_and(|gb| gb > 0.0) => DrafterPin::Always,
+        None => DrafterPin::Off,
+    }
 }
 
 /// Whether `pin` keeps the drafter resident with `requests` queued or resident requests.
@@ -4718,7 +4733,17 @@ pub(crate) fn drafter_pin_holds(pin: DrafterPin, requests: usize) -> bool {
 
 #[cfg(test)]
 mod drafter_pin_setting {
-    use super::{drafter_pin_holds, DrafterPin};
+    use super::{drafter_pin_holds, pin_for, DrafterPin};
+
+    #[test]
+    fn the_host_prefix_tier_pins_the_drafter_unless_a_pin_is_set() {
+        assert_eq!(pin_for(None, None), DrafterPin::Off);
+        assert_eq!(pin_for(None, Some("40")), DrafterPin::Always, "host tier on: the drafter stays");
+        assert_eq!(pin_for(None, Some("0")), DrafterPin::Off, "host tier off");
+        assert_eq!(pin_for(Some("solo"), Some("40")), DrafterPin::Solo, "an explicit pin wins");
+        assert_eq!(pin_for(Some("0"), Some("40")), DrafterPin::Off, "an explicit 0 turns it off");
+        assert_eq!(pin_for(Some(""), Some("40")), DrafterPin::Always, "empty = unset");
+    }
 
     #[test]
     fn the_pin_setting_parses_and_solo_covers_one_request() {

@@ -123,6 +123,39 @@ impl MethodCheckpoint {
         }
     }
 
+    /// Whether the checkpoint holds no device reference: a drafter whose
+    /// last target row's feature awaits its successor keeps that feature as
+    /// a weak device reference ([`OpenFeature::Device`]), which does not
+    /// survive the executor state it points into.
+    pub fn is_detached(&self) -> bool {
+        match self {
+            Self::Plain => true,
+            Self::Mtp(checkpoint) | Self::DFlash(checkpoint) => !matches!(
+                checkpoint.tail,
+                DraftTail::Trailing {
+                    open: Some(OpenFeature::Device(_)),
+                    ..
+                }
+            ),
+        }
+    }
+
+    /// The checkpoint with its device open feature read into host rows
+    /// (`reader`, while the feature is resident), so it resumes beside a
+    /// state restored elsewhere (a copy of the prefix in host memory) as it
+    /// would beside the original.
+    pub fn detached(&self, reader: &mut dyn FeatureReader) -> Result<Self, String> {
+        let mut checkpoint = self.clone();
+        if let Self::Mtp(draft) | Self::DFlash(draft) = &mut checkpoint {
+            if let DraftTail::Trailing { open, .. } = &mut draft.tail {
+                if let Some(device @ OpenFeature::Device(_)) = open.take() {
+                    *open = Some(OpenFeature::Host(crate::mtp::DrafterState::open_rows(reader, device)?));
+                }
+            }
+        }
+        Ok(checkpoint)
+    }
+
     /// Host bytes the checkpoint keeps.
     pub fn retained_bytes(&self) -> u64 {
         match self {
